@@ -1233,14 +1233,17 @@ void fragment() {
 	ALBEDO = COLOR.rgb;
 	vec3 dir = orthogonal ? -vec3(0, 0, 1) : VIEW;
 	float angle_fade = abs(dot(dir, NORMAL));
-	angle_fade = smoothstep(0.05, 0.2, angle_fade);
+	// Fade out earlier at grazing angles, where thin lines shimmer and alias the most.
+	angle_fade = smoothstep(0.1, 0.4, angle_fade);
 
 	vec3 world_pos = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	vec3 world_normal = (INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz;
 	vec3 camera_world_pos = INV_VIEW_MATRIX[3].xyz;
 	vec3 camera_world_pos_on_plane = camera_world_pos * (1.0 - world_normal);
 	float dist_fade = 1.0 - (distance(world_pos, camera_world_pos_on_plane) / grid_size);
-	dist_fade = smoothstep(0.02, 0.3, dist_fade);
+	// Squared curve gives a softer falloff toward the horizon.
+	dist_fade = smoothstep(0.0, 0.5, dist_fade);
+	dist_fade *= dist_fade;
 
 	ALPHA = COLOR.a * dist_fade * angle_fade;
 }
@@ -4111,7 +4114,18 @@ void fragment() {
 
 		preview_sun = memnew(DirectionalLight3D);
 		preview_sun->set_shadow(true);
-		preview_sun->set_shadow_mode(DirectionalLight3D::SHADOW_PARALLEL_4_SPLITS);
+		// Fewer cascades on weaker GPUs (mobile) keeps the preview sun cheap.
+		switch ((int)EDITOR_GET("editors/3d/preview_sun_shadow_quality")) {
+			case 0: {
+				preview_sun->set_shadow_mode(DirectionalLight3D::SHADOW_ORTHOGONAL);
+			} break;
+			case 1: {
+				preview_sun->set_shadow_mode(DirectionalLight3D::SHADOW_PARALLEL_2_SPLITS);
+			} break;
+			default: {
+				preview_sun->set_shadow_mode(DirectionalLight3D::SHADOW_PARALLEL_4_SPLITS);
+			} break;
+		}
 		preview_environment = memnew(WorldEnvironment);
 		environment.instantiate();
 		preview_environment->set_environment(environment);

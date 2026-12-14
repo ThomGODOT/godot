@@ -108,6 +108,35 @@ void ViewportNavigationControl::_notification(int p_what) {
 			}
 		} break;
 
+		case NOTIFICATION_INTERNAL_PROCESS: {
+			// Animates the knob (spring back, smooth follow) and the double-tap flash,
+			// and keeps the view moving while an up/down button is held.
+			const float delta = get_process_delta_time();
+			const Vector2 target = _knob_target();
+			knob_visual = knob_visual.lerp(target, 1.0f - Math::exp(-delta * 24.0f));
+			if (knob_visual.distance_to(target) < 0.25f) {
+				knob_visual = target;
+			}
+			flash = MAX(0.0f, flash - delta * 3.0f);
+			if (knob_visual == target && flash <= 0.0f && vert_index == -1) {
+				set_process_internal(false);
+			}
+			queue_redraw();
+		} break;
+
+		case NOTIFICATION_VISIBILITY_CHANGED: {
+			if (!is_visible_in_tree()) {
+				_release_all();
+			}
+		} break;
+
+		case NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+		case NOTIFICATION_APPLICATION_FOCUS_OUT:
+		case NOTIFICATION_APPLICATION_PAUSED: {
+			// The release event never arrives if the app goes to the background: let go of everything.
+			_release_all();
+		} break;
+
 		case NOTIFICATION_MOUSE_ENTER: {
 			hovered = true;
 			queue_redraw();
@@ -120,43 +149,381 @@ void ViewportNavigationControl::_notification(int p_what) {
 	}
 }
 
+// The stick is a square of the control's height. Next to it is a column for the side buttons:
+// on the right of the move stick, on the left of the look stick.
+float ViewportNavigationControl::_stick_size() const {
+	return get_size().y;
+}
+
+Vector2 ViewportNavigationControl::_stick_center() const {
+	const float h = get_size().y;
+	const float x = nav_mode == View3DController::NAV_MODE_LOOK ? get_size().x - h / 2.0f : h / 2.0f;
+	return Vector2(x, h / 2.0f);
+}
+
+float ViewportNavigationControl::_base_radius() const {
+	return _stick_size() / 2.0 - 5.0 * EDSCALE; // small margin so the boost glow is not clipped
+}
+
+float ViewportNavigationControl::_knob_radius() const {
+	return AXIS_CIRCLE_RADIUS * 0.8f;
+}
+
+float ViewportNavigationControl::_dead_zone() const {
+	return _stick_size() * 0.5f * 0.12f; // ignore the first 12% so a resting thumb does not drift the view
+}
+
+Vector2 ViewportNavigationControl::_knob_target() const {
+	if (focused_index == -1) {
+		return Vector2();
+	}
+	const Vector2 delta = focused_pos - _stick_center();
+	return delta.limit_length(_base_radius() - _knob_radius() * 0.5f);
+}
+
+float ViewportNavigationControl::_button_radius() const {
+	return 20.0f * EDSCALE;
+}
+
+Vector2 ViewportNavigationControl::_up_center() const {
+	return Vector2(_stick_size() + 4.0f * EDSCALE + _button_radius(), 4.0f * EDSCALE + _button_radius());
+}
+
+Vector2 ViewportNavigationControl::_down_center() const {
+	return Vector2(_stick_size() + 4.0f * EDSCALE + _button_radius(), _stick_size() - 4.0f * EDSCALE - _button_radius());
+}
+
+Vector2 ViewportNavigationControl::_chip_center() const {
+	const float x = nav_mode == View3DController::NAV_MODE_LOOK ? 4.0f * EDSCALE + _button_radius() : _stick_size() + 4.0f * EDSCALE + _button_radius();
+	return Vector2(x, _stick_size() / 2.0f);
+}
+
+// Only the stick and the buttons catch touches; the empty gaps let clicks through to the 3D view.
+bool ViewportNavigationControl::has_point(const Point2 &p_point) const {
+	if (nav_mode == View3DController::NAV_MODE_NONE) {
+		return Control::has_point(p_point);
+	}
+	if (p_point.distance_to(_stick_center()) < _stick_size() / 2.0f) {
+		return true;
+	}
+	const float r = _button_radius() + 4.0f * EDSCALE;
+	if (p_point.distance_to(_chip_center()) < r) {
+		return true;
+	}
+	if (nav_mode == View3DController::NAV_MODE_MOVE) {
+		return p_point.distance_to(_up_center()) < r || p_point.distance_to(_down_center()) < r;
+	}
+	return false;
+}
+
+// Lets go of the stick and the buttons (used when the control is hidden or the app loses focus).
+void ViewportNavigationControl::_release_all() {
+	const bool was_focused = focused_index != -1;
+	focused_index = -1;
+	vert_index = -1;
+	vert_dir = 0;
+	chip_index = -1;
+	boosting = false;
+	move_rest_x = move_rest_y = move_rest_z = 0.0;
+	nav_last_usec = 0;
+	if (was_focused && Input::get_singleton()->get_mouse_mode() == Input::MouseMode::MOUSE_MODE_CAPTURED) {
+		Input::get_singleton()->set_mouse_mode(Input::MouseMode::MOUSE_MODE_VISIBLE);
+		Input::get_singleton()->warp_mouse(focused_mouse_start);
+	}
+	set_process_internal(true); // animate the knob back
+	queue_redraw();
+}
+
+void ViewportNavigationControl::set_speed_preset(int p_preset) {
+	const int count = nav_mode == View3DController::NAV_MODE_MOVE ? (int)SPEED_PRESET_MAX : (int)SPEED_AUTO;
+	speed_preset = CLAMP(p_preset, 0, count - 1);
+	queue_redraw();
+}
+
+float ViewportNavigationControl::_speed_factor() const {
+	switch (speed_preset) {
+		case SPEED_SLOW: {
+			return 0.25f;
+		}
+		case SPEED_FAST: {
+			return 3.0f;
+		}
+		case SPEED_AUTO: {
+			// Faster when zoomed out, slower for detail work (1x at the default distance of 4).
+			if (nav_mode == View3DController::NAV_MODE_MOVE && viewport != nullptr) {
+				return CLAMP((float)viewport->view_3d_controller->cursor.distance / 4.0f, 0.25f, 500.0f);
+			}
+			return 1.0f;
+		}
+		default: {
+			return 1.0f;
+		}
+	}
+}
+
+void ViewportNavigationControl::_cycle_speed() {
+	// The look stick has no AUTO mode.
+	const int count = nav_mode == View3DController::NAV_MODE_MOVE ? (int)SPEED_PRESET_MAX : (int)SPEED_AUTO;
+	speed_preset = (speed_preset + 1) % count;
+	queue_redraw();
+}
+
+// Moves the camera. Far from the origin a float position can't represent tiny steps (at 1,000,000 m the
+// smallest step is about 6 cm), so a small per-frame move gets rounded away and the stick seems dead.
+// The leftover is kept in a double and applied once it is big enough to survive the rounding.
+void ViewportNavigationControl::_move_cursor(const Vector3 &p_motion) {
+	auto &cursor = viewport->view_3d_controller->cursor;
+	auto step_axis = [](auto &r_pos, auto &r_eye, double &r_rest, double p_motion_axis) {
+		r_rest += p_motion_axis;
+		const double a = (double)r_pos < 0.0 ? -(double)r_pos : (double)r_pos;
+		const double b = (double)r_eye < 0.0 ? -(double)r_eye : (double)r_eye;
+		const double min_step = MAX(MAX(a, b) * 2.4e-7, 1.0e-7); // about two float steps
+		const double rest_abs = r_rest < 0.0 ? -r_rest : r_rest;
+		if (rest_abs < min_step) {
+			return;
+		}
+		const double before = (double)r_pos;
+		r_pos += r_rest;
+		const double applied = (double)r_pos - before;
+		r_eye += applied; // eye and pivot always move together
+		r_rest -= applied;
+	};
+	step_axis(cursor.pos_x, cursor.eye_pos_x, move_rest_x, p_motion.x);
+	step_axis(cursor.pos_y, cursor.eye_pos_y, move_rest_y, p_motion.y);
+	step_axis(cursor.pos_z, cursor.eye_pos_z, move_rest_z, p_motion.z);
+}
+
+void ViewportNavigationControl::_on_double_tap() {
+	flash = 1.0f;
+	set_process_internal(true);
+	Input::get_singleton()->vibrate_handheld(20);
+
+	switch (nav_mode) {
+		case View3DController::NAV_MODE_MOVE: {
+			// Double-tap the move stick: frame the selection.
+			viewport->focus_selection();
+		} break;
+
+		case View3DController::NAV_MODE_LOOK: {
+			// Double-tap the look stick: level the horizon.
+			viewport->view_3d_controller->cursor.x_rot = 0.0;
+			viewport->view_3d_controller->cursor.unsnapped_x_rot = 0.0;
+		} break;
+
+		default: {
+		} break;
+	}
+}
+
+void ViewportNavigationControl::_draw_round_button(const Vector2 &p_center, bool p_pressed, const Color &p_accent) {
+	const float r = _button_radius();
+	draw_circle(p_center + Vector2(0, 2.0 * EDSCALE), r * 1.04, Color(0, 0, 0, 0.28), true, -1.0, true);
+	draw_circle(p_center, r, Color(0.07, 0.08, 0.10, p_pressed ? 0.8 : 0.5), true, -1.0, true);
+	draw_arc(p_center, r - EDSCALE, 0, Math::TAU, 40, p_pressed ? Color(p_accent, 0.9) : Color(1, 1, 1, 0.28), 2.0 * EDSCALE, true);
+}
+
 void ViewportNavigationControl::_draw() {
 	if (nav_mode == View3DController::NAV_MODE_NONE) {
 		return;
 	}
 
-	Vector2 center = get_size() / 2.0;
-	float radius = get_size().x / 2.0;
-
+	const Vector2 center = _stick_center();
+	const float base_r = _base_radius();
+	const float knob_r = _knob_radius();
 	const bool focused = focused_index != -1;
-	draw_circle(center, radius, Color(0.5, 0.5, 0.5, focused || hovered ? 0.35 : 0.15));
+	const Color accent = get_theme_color(SNAME("accent_color"), EditorStringName(Editor));
+	const float travel = MAX(base_r - knob_r * 0.5f, 1.0f);
+	const float t = CLAMP(knob_visual.length() / travel, 0.0f, 1.0f);
 
-	const Color c = focused ? Color(0.9, 0.9, 0.9, 0.9) : Color(0.5, 0.5, 0.5, 0.25);
+	// Base: soft dark disc, lighter core, thin rim that lights up while held.
+	draw_circle(center, base_r, Color(0.07, 0.08, 0.10, focused || hovered ? 0.55 : 0.38), true, -1.0, true);
+	draw_circle(center, base_r * 0.6, Color(1, 1, 1, focused ? 0.06 : 0.035), true, -1.0, true);
+	draw_arc(center, base_r - EDSCALE, 0, Math::TAU, 72, focused ? Color(accent, 0.85) : Color(1, 1, 1, 0.26), 2.0 * EDSCALE, true);
+	if (focused) {
+		draw_arc(center, _dead_zone(), 0, Math::TAU, 32, Color(1, 1, 1, 0.18), EDSCALE, true);
+	}
 
-	Vector2 circle_pos = focused ? center.move_toward(focused_pos, radius) : center;
+	// Direction hints. The one you push toward lights up.
+	const Color glyph_col = Color(1, 1, 1, focused ? 0.5 : 0.3);
+	const Vector2 dir_now = knob_visual.length() > 1.0f ? knob_visual.normalized() : Vector2();
+	for (int i = 0; i < 4; i++) {
+		const Vector2 dir = Vector2(0, -1).rotated(i * Math::PI * 0.5);
+		const Vector2 perp = dir.orthogonal();
+		const float align = CLAMP(dir_now.dot(dir), 0.0f, 1.0f) * t;
+		const Color gc = glyph_col.lerp(accent.lightened(0.35), align);
 
-	draw_circle(circle_pos, AXIS_CIRCLE_RADIUS, c);
-	draw_circle(circle_pos, AXIS_CIRCLE_RADIUS * 0.8, c.darkened(0.4));
+		if (nav_mode == View3DController::NAV_MODE_LOOK) {
+			// Look: short radial ticks.
+			draw_line(center + dir * base_r * 0.62, center + dir * base_r * 0.8, gc, 2.5 * EDSCALE, true);
+		} else {
+			// Move: chevrons.
+			const float r = base_r * 0.7;
+			const float cs = 6.0 * EDSCALE;
+			Vector<Vector2> pts;
+			pts.push_back(center + dir * (r - cs * 0.6) + perp * cs);
+			pts.push_back(center + dir * (r + cs * 0.6));
+			pts.push_back(center + dir * (r - cs * 0.6) - perp * cs);
+			draw_polyline(pts, gc, 2.5 * EDSCALE, true);
+		}
+	}
+	if (nav_mode == View3DController::NAV_MODE_LOOK) {
+		draw_arc(center, 9.0 * EDSCALE, 0, Math::TAU, 24, glyph_col, 1.5 * EDSCALE, true);
+	}
+
+	// Boost: glowing outer ring while the finger is pushed past the edge.
+	if (boosting) {
+		draw_arc(center, base_r + 2.0 * EDSCALE, 0, Math::TAU, 72, Color(accent.lightened(0.25), 0.9), 3.0 * EDSCALE, true);
+	}
+
+	// Double-tap feedback: an expanding ring.
+	if (flash > 0.0f) {
+		draw_arc(center, base_r * (0.55 + 0.45 * (1.0 - flash)), 0, Math::TAU, 72, Color(accent.lightened(0.2), flash * 0.85), 3.0 * EDSCALE, true);
+	}
+
+	// Tether from the center to the knob.
+	if (focused && knob_visual.length() > 2.0f) {
+		draw_line(center, center + knob_visual, Color(accent, 0.3 + 0.4 * t), 4.0 * EDSCALE, true);
+	}
+
+	// Knob: shadow, body, soft highlight, edge.
+	const Vector2 pos = center + knob_visual;
+	const float kr = knob_r * (focused ? 1.06f : 1.0f);
+	draw_circle(pos + Vector2(0, 2.0 * EDSCALE), kr * 1.05, Color(0, 0, 0, 0.3), true, -1.0, true);
+	Color body = focused ? accent.lerp(Color(1, 1, 1), 0.25) : Color(0.82, 0.84, 0.88);
+	body.a = focused ? 0.95 : 0.55;
+	draw_circle(pos, kr, body, true, -1.0, true);
+	draw_circle(pos - Vector2(0, kr * 0.28), kr * 0.55, Color(1, 1, 1, focused ? 0.18 : 0.12), true, -1.0, true);
+	draw_arc(pos, kr - EDSCALE, 0, Math::TAU, 40, Color(0, 0, 0, 0.35), 1.5 * EDSCALE, true);
+
+	// Up / down buttons (move stick only): fly straight up or down.
+	if (nav_mode == View3DController::NAV_MODE_MOVE) {
+		const float s = 7.0f * EDSCALE;
+		for (int i = 0; i < 2; i++) {
+			const bool up = i == 0;
+			const Vector2 c = up ? _up_center() : _down_center();
+			const bool pressed = vert_dir == (up ? 1 : -1);
+			_draw_round_button(c, pressed, accent);
+			const float d = up ? -1.0f : 1.0f; // chevron points up or down
+			Vector<Vector2> pts;
+			pts.push_back(c + Vector2(-s, -d * s * 0.4f));
+			pts.push_back(c + Vector2(0, d * s * 0.6f));
+			pts.push_back(c + Vector2(s, -d * s * 0.4f));
+			draw_polyline(pts, pressed ? accent.lightened(0.35) : Color(1, 1, 1, 0.8), 2.5 * EDSCALE, true);
+		}
+	}
+
+	// Speed button: tap to cycle the speed preset.
+	{
+		const Vector2 c = _chip_center();
+		_draw_round_button(c, chip_index != -1, accent);
+
+		const Ref<Font> font = get_theme_font(SNAME("main"), EditorStringName(EditorFonts));
+		const int fs = (int)(get_theme_font_size(SNAME("main_size"), EditorStringName(EditorFonts)) * 0.75f);
+		String label;
+		String sub;
+		switch (speed_preset) {
+			case SPEED_SLOW: {
+				label = "x0.25";
+			} break;
+			case SPEED_FAST: {
+				label = "x3";
+			} break;
+			case SPEED_AUTO: {
+				label = "AUTO";
+				sub = vformat("x%d", (int)Math::round(_speed_factor()));
+			} break;
+			default: {
+				label = "x1";
+			} break;
+		}
+		const Color text_col = speed_preset == SPEED_AUTO ? accent.lightened(0.35) : Color(1, 1, 1, 0.9);
+		const float y_off = sub.is_empty() ? fs * 0.35f : -fs * 0.1f;
+		const float w = font->get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x;
+		draw_string(font, Vector2(c.x - w / 2.0f, c.y + y_off), label, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, text_col);
+		if (!sub.is_empty()) {
+			const float w2 = font->get_string_size(sub, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x;
+			draw_string(font, Vector2(c.x - w2 / 2.0f, c.y + fs * 0.95f), sub, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color(1, 1, 1, 0.6));
+		}
+	}
 }
 
 void ViewportNavigationControl::_process_click(int p_index, Vector2 p_position, bool p_pressed) {
 	hovered = false;
 	queue_redraw();
 
+	const float hit_r = _button_radius() + 4.0f * EDSCALE;
+
+	// The side buttons work with a second finger while the stick is held.
+	if (!p_pressed) {
+		if (p_index == vert_index) {
+			vert_index = -1;
+			vert_dir = 0;
+			set_process_internal(true);
+			return;
+		}
+		if (p_index == chip_index) {
+			// Cycle on release, only if the finger is still on the button (sliding off cancels).
+			const bool inside = p_position.distance_to(_chip_center()) < hit_r * 1.6f;
+			chip_index = -1;
+			if (inside) {
+				_cycle_speed();
+				Input::get_singleton()->vibrate_handheld(10);
+			}
+			return;
+		}
+	} else if (vert_index == -1 && chip_index == -1) {
+		if (nav_mode == View3DController::NAV_MODE_MOVE) {
+			const bool is_up = p_position.distance_to(_up_center()) < hit_r;
+			const bool is_down = p_position.distance_to(_down_center()) < hit_r;
+			if (is_up || is_down) {
+				vert_index = p_index;
+				vert_dir = is_up ? 1 : -1;
+				Input::get_singleton()->vibrate_handheld(10);
+				set_process_internal(true);
+				queue_redraw();
+				return;
+			}
+		}
+		if (p_position.distance_to(_chip_center()) < hit_r) {
+			chip_index = p_index;
+			queue_redraw();
+			return;
+		}
+	}
+
 	if (focused_index != -1 && focused_index != p_index) {
 		return;
 	}
 	if (p_pressed) {
-		if (p_position.distance_to(get_size() / 2.0) < get_size().x / 2.0) {
+		if (p_position.distance_to(_stick_center()) < _stick_size() / 2.0) {
 			focused_pos = p_position;
 			focused_index = p_index;
+			press_pos = p_position;
+			press_msec = OS::get_singleton()->get_ticks_msec();
+			Input::get_singleton()->vibrate_handheld(10);
+			set_process_internal(true);
 			queue_redraw();
 		}
 	} else {
+		const uint64_t now = OS::get_singleton()->get_ticks_msec();
+		const bool was_tap = focused_index != -1 && focused_pos.distance_to(press_pos) < 10.0f * EDSCALE && now - press_msec < 250;
+
 		focused_index = -1;
+		boosting = false;
+		move_rest_x = move_rest_y = move_rest_z = 0.0;
+		set_process_internal(true); // animate the knob back to the center
 		if (Input::get_singleton()->get_mouse_mode() == Input::MouseMode::MOUSE_MODE_CAPTURED) {
 			Input::get_singleton()->set_mouse_mode(Input::MouseMode::MOUSE_MODE_VISIBLE);
 			Input::get_singleton()->warp_mouse(focused_mouse_start);
+		}
+
+		if (was_tap) {
+			if (last_tap_msec != 0 && now - last_tap_msec < 350) {
+				last_tap_msec = 0;
+				_on_double_tap();
+			} else {
+				last_tap_msec = now;
+			}
 		}
 	}
 }
@@ -168,6 +535,7 @@ void ViewportNavigationControl::_process_drag(int p_index, Vector2 p_position, V
 			focused_mouse_start = p_position;
 		}
 		focused_pos += p_relative_position;
+		set_process_internal(true);
 		queue_redraw();
 	}
 }
@@ -197,16 +565,53 @@ void ViewportNavigationControl::gui_input(const Ref<InputEvent> &p_event) {
 }
 
 void ViewportNavigationControl::_update_navigation() {
+	if (focused_index == -1 && vert_dir == 0) {
+		nav_last_usec = 0;
+		return;
+	}
+
+	// Speed is tuned for 60 fps. Scale by the real frame time so a slow or a 120 Hz device moves at the same pace.
+	const uint64_t now_us = OS::get_singleton()->get_ticks_usec();
+	float frame_scale = 1.0f;
+	if (nav_last_usec != 0) {
+		frame_scale = CLAMP((float)(now_us - nav_last_usec) / 16667.0f, 0.25f, 3.0f);
+	}
+	nav_last_usec = now_us;
+
+	// Up/down buttons: straight along the world's up axis, same pace as a full push of the stick.
+	if (nav_mode == View3DController::NAV_MODE_MOVE && vert_dir != 0) {
+		const real_t full = _base_radius() / (_stick_size() * 100.0);
+		const real_t vspeed = viewport->view_3d_controller->get_freelook_speed() * full * _speed_factor() * frame_scale;
+		_move_cursor(Vector3(0, vert_dir * vspeed, 0));
+	}
+
 	if (focused_index == -1) {
 		return;
 	}
 
-	Vector2 delta = focused_pos - (get_size() / 2.0);
-	Vector2 delta_normalized = delta.normalized();
+	Vector2 delta = focused_pos - _stick_center();
+
+	// Pushing past the ring boosts the speed: flag it (and give a small tick) when it starts.
+	const bool now_boosting = delta.length() > _stick_size() * 0.5f;
+	if (now_boosting != boosting) {
+		boosting = now_boosting;
+		if (boosting) {
+			Input::get_singleton()->vibrate_handheld(8);
+		}
+	}
+
+	// Dead zone: a resting thumb should not move the view.
+	const float len = delta.length();
+	if (len < _dead_zone()) {
+		return;
+	}
+	const Vector2 delta_normalized = delta / len;
+	// Re-map the rest of the range so the speed ramps up from zero at the dead zone edge instead of jumping.
+	delta = delta_normalized * ((len - _dead_zone()) / 0.88f);
 	switch (nav_mode) {
 		case View3DController::NAV_MODE_MOVE: {
-			real_t speed_multiplier = MIN(delta.length() / (get_size().x * 100.0), 3.0);
-			real_t speed = viewport->view_3d_controller->get_freelook_speed() * speed_multiplier;
+			real_t speed_multiplier = MIN(delta.length() / (_stick_size() * 100.0), 3.0);
+			real_t speed = viewport->view_3d_controller->get_freelook_speed() * speed_multiplier * _speed_factor() * frame_scale;
 
 			Vector3 forward;
 			if (viewport->view_3d_controller->get_freelook_scheme() == View3DController::FreelookScheme::FREELOOK_FULLY_AXIS_LOCKED) {
@@ -220,33 +625,27 @@ void ViewportNavigationControl::_update_navigation() {
 			const Vector3 right = viewport->camera->get_transform().basis.xform(Vector3(delta_normalized.x, 0, 0));
 
 			const Vector3 direction = forward + right;
-			const Vector3 motion = direction * speed;
-			viewport->view_3d_controller->cursor.pos_x += motion.x;
-			viewport->view_3d_controller->cursor.pos_y += motion.y;
-			viewport->view_3d_controller->cursor.pos_z += motion.z;
-			viewport->view_3d_controller->cursor.eye_pos_x += motion.x;
-			viewport->view_3d_controller->cursor.eye_pos_y += motion.y;
-			viewport->view_3d_controller->cursor.eye_pos_z += motion.z;
+			_move_cursor(direction * speed);
 		} break;
 
 		case View3DController::NAV_MODE_LOOK: {
-			real_t speed_multiplier = MIN(delta.length() / (get_size().x * 2.5), 3.0);
-			real_t speed = viewport->view_3d_controller->get_freelook_speed() * speed_multiplier;
+			real_t speed_multiplier = MIN(delta.length() / (_stick_size() * 2.5), 3.0);
+			real_t speed = viewport->view_3d_controller->get_freelook_speed() * speed_multiplier * _speed_factor() * frame_scale;
 			viewport->view_3d_controller->cursor_look(nullptr, delta_normalized * speed);
 		} break;
 
 		case View3DController::NAV_MODE_PAN: {
-			real_t speed_multiplier = MIN(delta.length() / (get_size().x), 3.0);
+			real_t speed_multiplier = MIN(delta.length() / (_stick_size()), 3.0);
 			real_t speed = viewport->view_3d_controller->get_freelook_speed() * speed_multiplier;
 			viewport->view_3d_controller->cursor_pan(nullptr, -delta_normalized * speed);
 		} break;
 		case View3DController::NAV_MODE_ZOOM: {
-			real_t speed_multiplier = MIN(delta.length() / (get_size().x), 3.0);
+			real_t speed_multiplier = MIN(delta.length() / (_stick_size()), 3.0);
 			real_t speed = viewport->view_3d_controller->get_freelook_speed() * speed_multiplier;
 			viewport->view_3d_controller->cursor_zoom(nullptr, delta_normalized * speed);
 		} break;
 		case View3DController::NAV_MODE_ORBIT: {
-			real_t speed_multiplier = MIN(delta.length() / (get_size().x), 3.0);
+			real_t speed_multiplier = MIN(delta.length() / (_stick_size()), 3.0);
 			real_t speed = viewport->view_3d_controller->get_freelook_speed() * speed_multiplier;
 			viewport->view_3d_controller->cursor_orbit(nullptr, delta_normalized * speed);
 		} break;
@@ -5168,6 +5567,12 @@ void Node3DEditorViewport::update_transform_gizmo_highlight() {
 }
 
 void Node3DEditorViewport::set_state(const Dictionary &p_state) {
+	if (p_state.has("move_speed_preset")) {
+		position_control->set_speed_preset(p_state["move_speed_preset"]);
+	}
+	if (p_state.has("look_speed_preset")) {
+		look_control->set_speed_preset(p_state["look_speed_preset"]);
+	}
 	if (p_state.has("position")) {
 		Vector3 pos = p_state["position"];
 		view_3d_controller->cursor.pos_x = pos.x;
@@ -5367,6 +5772,8 @@ Dictionary Node3DEditorViewport::get_state() const {
 		d["previewing"] = EditorNode::get_singleton()->get_edited_scene()->get_path_to(previewing);
 	}
 	d["lock_rotation"] = view_3d_controller->is_locking_rotation();
+	d["move_speed_preset"] = position_control->get_speed_preset();
+	d["look_speed_preset"] = look_control->get_speed_preset();
 
 	return d;
 }
@@ -7229,20 +7636,20 @@ Node3DEditorViewport::Node3DEditorViewport(Node3DEditor *p_spatial_editor, int p
 
 	position_control = memnew(ViewportNavigationControl);
 	position_control->set_navigation_mode(View3DController::NAV_MODE_MOVE);
-	position_control->set_custom_minimum_size(Size2(navigation_control_size, navigation_control_size) * EDSCALE);
+	position_control->set_custom_minimum_size(Size2(navigation_control_size + 48, navigation_control_size) * EDSCALE);
 	position_control->set_h_size_flags(SIZE_SHRINK_END);
 	position_control->set_anchor_and_offset(SIDE_LEFT, ANCHOR_BEGIN, 0);
 	position_control->set_anchor_and_offset(SIDE_TOP, ANCHOR_END, -navigation_control_size * EDSCALE);
-	position_control->set_anchor_and_offset(SIDE_RIGHT, ANCHOR_BEGIN, navigation_control_size * EDSCALE);
+	position_control->set_anchor_and_offset(SIDE_RIGHT, ANCHOR_BEGIN, (navigation_control_size + 48) * EDSCALE);
 	position_control->set_anchor_and_offset(SIDE_BOTTOM, ANCHOR_END, 0);
 	position_control->set_viewport(this);
 	surface->add_child(position_control);
 
 	look_control = memnew(ViewportNavigationControl);
 	look_control->set_navigation_mode(View3DController::NAV_MODE_LOOK);
-	look_control->set_custom_minimum_size(Size2(navigation_control_size, navigation_control_size) * EDSCALE);
+	look_control->set_custom_minimum_size(Size2(navigation_control_size + 48, navigation_control_size) * EDSCALE);
 	look_control->set_h_size_flags(SIZE_SHRINK_END);
-	look_control->set_anchor_and_offset(SIDE_LEFT, ANCHOR_END, -navigation_control_size * EDSCALE);
+	look_control->set_anchor_and_offset(SIDE_LEFT, ANCHOR_END, -(navigation_control_size + 48) * EDSCALE);
 	look_control->set_anchor_and_offset(SIDE_TOP, ANCHOR_END, -navigation_control_size * EDSCALE);
 	look_control->set_anchor_and_offset(SIDE_RIGHT, ANCHOR_END, 0);
 	look_control->set_anchor_and_offset(SIDE_BOTTOM, ANCHOR_END, 0);

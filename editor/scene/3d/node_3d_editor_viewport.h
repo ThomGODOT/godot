@@ -79,6 +79,14 @@ public:
 class ViewportNavigationControl : public Control {
 	GDCLASS(ViewportNavigationControl, Control);
 
+	enum SpeedPreset {
+		SPEED_NORMAL,
+		SPEED_FAST,
+		SPEED_SLOW,
+		SPEED_AUTO, // move stick only: follows the zoom distance
+		SPEED_PRESET_MAX,
+	};
+
 	Node3DEditorViewport *viewport = nullptr;
 	Vector2i focused_mouse_start;
 	Vector2 focused_pos;
@@ -87,6 +95,41 @@ class ViewportNavigationControl : public Control {
 	View3DController::NavigationMode nav_mode = View3DController::NavigationMode::NAV_MODE_NONE;
 
 	const float AXIS_CIRCLE_RADIUS = 30.0f * EDSCALE;
+
+	// NOVEX joystick look and feel.
+	Vector2 knob_visual; // animated knob offset from the center, in pixels
+	Vector2 press_pos;
+	uint64_t press_msec = 0;
+	uint64_t last_tap_msec = 0;
+	float flash = 0.0f; // double-tap feedback, fades from 1 to 0
+	bool boosting = false; // pushed past the ring: faster movement
+	double move_rest_x = 0.0; // movement too small to survive float rounding far from the origin
+	double move_rest_y = 0.0;
+	double move_rest_z = 0.0;
+
+	// NOVEX side buttons and speed presets.
+	int vert_index = -1; // finger holding the up/down button
+	int vert_dir = 0; // +1 up, -1 down
+	int chip_index = -1; // finger holding the speed button
+	int speed_preset = SPEED_NORMAL;
+	uint64_t nav_last_usec = 0; // time of the previous movement step, for frame-rate independent speed
+
+	float _stick_size() const;
+	Vector2 _stick_center() const;
+	float _base_radius() const;
+	float _knob_radius() const;
+	float _dead_zone() const;
+	Vector2 _knob_target() const;
+	float _button_radius() const;
+	Vector2 _up_center() const;
+	Vector2 _down_center() const;
+	Vector2 _chip_center() const;
+	float _speed_factor() const;
+	void _cycle_speed();
+	void _move_cursor(const Vector3 &p_motion);
+	void _draw_round_button(const Vector2 &p_center, bool p_pressed, const Color &p_accent);
+	void _on_double_tap();
+	void _release_all();
 
 protected:
 	void _notification(int p_what);
@@ -97,6 +140,9 @@ protected:
 	void _update_navigation();
 
 public:
+	virtual bool has_point(const Point2 &p_point) const override;
+	int get_speed_preset() const { return speed_preset; }
+	void set_speed_preset(int p_preset);
 	void set_navigation_mode(View3DController::NavigationMode p_nav_mode);
 	void set_viewport(Node3DEditorViewport *p_viewport);
 };
