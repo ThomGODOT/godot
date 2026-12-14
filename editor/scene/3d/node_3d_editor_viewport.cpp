@@ -3563,9 +3563,30 @@ void Node3DEditorViewport::_project_settings_changed() {
 
 	// Update MSAA, screen-space AA and debanding if changed
 
-	const int msaa_mode = GLOBAL_GET("rendering/anti_aliasing/quality/msaa_3d");
+	int msaa_mode = GLOBAL_GET("rendering/anti_aliasing/quality/msaa_3d");
+	int ssaa_mode = GLOBAL_GET("rendering/anti_aliasing/quality/screen_space_aa");
+	// Editor-side override so the viewport stays smooth even if the opened project disables anti-aliasing.
+	switch ((int)EDITOR_GET("editors/3d/viewport_anti_aliasing")) {
+		case 1: {
+			msaa_mode = Viewport::MSAA_DISABLED;
+			ssaa_mode = Viewport::SCREEN_SPACE_AA_DISABLED;
+		} break;
+		case 2: {
+			msaa_mode = Viewport::MSAA_DISABLED;
+			ssaa_mode = Viewport::SCREEN_SPACE_AA_FXAA;
+		} break;
+		case 3: {
+			msaa_mode = Viewport::MSAA_2X;
+			ssaa_mode = Viewport::SCREEN_SPACE_AA_DISABLED;
+		} break;
+		case 4: {
+			msaa_mode = Viewport::MSAA_4X;
+			ssaa_mode = Viewport::SCREEN_SPACE_AA_DISABLED;
+		} break;
+		default: {
+		} break;
+	}
 	viewport->set_msaa_3d(Viewport::MSAA(msaa_mode));
-	const int ssaa_mode = GLOBAL_GET("rendering/anti_aliasing/quality/screen_space_aa");
 	viewport->set_screen_space_aa(Viewport::ScreenSpaceAA(ssaa_mode));
 	const bool use_taa = GLOBAL_GET("rendering/anti_aliasing/quality/use_taa");
 	viewport->set_use_taa(use_taa);

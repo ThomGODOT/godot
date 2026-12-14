@@ -3113,7 +3113,9 @@ void Node3DEditor::_preview_settings_changed() {
 		sky_material->set_energy_multiplier(environ_energy->get_value());
 		Color hz_color = environ_sky_color->get_pick_color().lerp(environ_ground_color->get_pick_color(), 0.5);
 		float hz_lum = hz_color.get_luminance() * 3.333;
-		hz_color = hz_color.lerp(Color(hz_lum, hz_lum, hz_lum), 0.5);
+		// NOVEX look: desaturate the horizon more so it blends into a soft haze instead of a harsh orange band.
+		const bool novex_look = EDITOR_GET("editors/3d/novex_look");
+		hz_color = hz_color.lerp(Color(hz_lum, hz_lum, hz_lum), novex_look ? 0.85 : 0.5);
 		sky_material->set_sky_top_color(environ_sky_color->get_pick_color());
 		sky_material->set_sky_horizon_color(hz_color);
 		sky_material->set_ground_bottom_color(environ_ground_color->get_pick_color());
@@ -3123,6 +3125,14 @@ void Node3DEditor::_preview_settings_changed() {
 		environment->set_glow_enabled(environ_glow_button->is_pressed());
 		environment->set_sdfgi_enabled(environ_gi_button->is_pressed());
 		environment->set_tonemapper(environ_tonemap_button->is_pressed() ? Environment::TONE_MAPPER_FILMIC : Environment::TONE_MAPPER_LINEAR);
+
+		// Light distance fog gives depth. It is cheap and only affects the editor preview environment.
+		environment->set_fog_enabled(novex_look);
+		if (novex_look) {
+			environment->set_fog_light_color(hz_color);
+			environment->set_fog_density(0.0005);
+			environment->set_fog_sky_affect(0.0);
+		}
 	}
 }
 
@@ -3140,13 +3150,14 @@ void Node3DEditor::_load_default_preview_settings() {
 	sun_angle_altitude->set_value_no_signal(-Math::rad_to_deg(sun_rotation.x));
 	sun_angle_azimuth->set_value_no_signal(180.0 - Math::rad_to_deg(sun_rotation.y));
 	sun_direction->queue_redraw();
-	environ_sky_color->set_pick_color(Color(0.385, 0.454, 0.55));
-	environ_ground_color->set_pick_color(Color(0.2, 0.169, 0.133));
+	const bool novex_look = EDITOR_GET("editors/3d/novex_look");
+	environ_sky_color->set_pick_color(novex_look ? Color(0.33, 0.47, 0.68) : Color(0.385, 0.454, 0.55));
+	environ_ground_color->set_pick_color(novex_look ? Color(0.32, 0.31, 0.3) : Color(0.2, 0.169, 0.133));
 	environ_energy->set_value_no_signal(1.0);
 	if (OS::get_singleton()->get_current_rendering_method() != "gl_compatibility" && OS::get_singleton()->get_current_rendering_method() != "dummy") {
 		environ_glow_button->set_pressed_no_signal(true);
 	}
-	environ_tonemap_button->set_pressed_no_signal(false);
+	environ_tonemap_button->set_pressed_no_signal(novex_look); // Filmic by default with the NOVEX look.
 	environ_ao_button->set_pressed_no_signal(false);
 	environ_gi_button->set_pressed_no_signal(false);
 	sun_shadow_max_distance->set_value_no_signal(100);
