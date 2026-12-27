@@ -1,0 +1,32 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+Import("env_modules")
+
+env_flecs_ecs = env_modules.Clone()
+
+thirdparty_dir = "#modules/flecs_ecs/thirdparty/"
+env_flecs_ecs.Prepend(CPPPATH=[thirdparty_dir])
+env_flecs_ecs.Append(CPPDEFINES=[("FLECS_CPP", "")])
+
+# Flecs source files
+
+thirdparty_obj = []
+
+env_flecs_thirdparty = env_flecs_ecs.Clone()
+env_flecs_thirdparty.disable_warnings()
+env_flecs_thirdparty.add_source_files(thirdparty_obj, "thirdparty/flecs.c")
+
+env.modules_sources += thirdparty_obj
+
+# Godot source files
+
+module_obj = []
+
+env_flecs_ecs.add_source_files(module_obj, "*.cpp")
+
+env.modules_sources += module_obj
+
+# Rebuild the module when Flecs is updated.
+env.Depends(module_obj, thirdparty_obj)
