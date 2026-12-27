@@ -32,6 +32,7 @@
 
 #include "core/object/ref_counted.h"
 #include "core/string/ustring.h"
+#include "core/variant/variant.h"
 
 #include "flecs.h"
 
@@ -46,6 +47,10 @@ protected:
 public:
 	int64_t create_entity(String p_name);
 	void destroy_entity(int64_t p_entity_id);
+	void add_tag(int64_t p_entity_id, String p_tag_name);
+	void remove_tag(int64_t p_entity_id, String p_tag_name);
+	bool has_tag(int64_t p_entity_id, String p_tag_name) const;
+	PackedInt64Array get_entities_with_tag(String p_tag_name) const;
 	void progress(double p_delta);
 	int64_t get_entity_count() const;
 };
